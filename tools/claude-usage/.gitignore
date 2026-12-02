@@ -1,0 +1,6 @@
+# never commit personal usage data
+usage.jsonl
+.state/
+.lock
+__pycache__/
+*.pyc
