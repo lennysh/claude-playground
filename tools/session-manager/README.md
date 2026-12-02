@@ -2,7 +2,7 @@
 
 [← back to all tools](../../README.md)
 
-`claude-sessions.py` lists your [Claude Code](https://code.claude.com) sessions across every project. From the same tool you can **archive** them (hide them from `/resume` but keep them restorable), **restore** them, or **delete** them for good.
+`claude-sessions.py` lists your [Claude Code](https://code.claude.com) sessions across every project. From the same tool you can **resume** any of them from any directory, **archive** them (hide them from `/resume` but keep them restorable), **restore** them, or **delete** them for good.
 
 ```text
 $ claude-sessions.py list --sort size
@@ -21,11 +21,35 @@ e5f6a7b8  2026-12-01 19:41    9.6M   74  my-webapp                 Refactor auth
 
 ## Install (optional)
 
-It runs from anywhere. To make it a command on your `PATH`:
+It runs from anywhere. To make it a command on your `PATH`, plus a `claude-resume` shortcut:
 
 ```bash
 ln -sf "$PWD/claude-sessions.py" ~/.local/bin/claude-sessions
+ln -sf "$PWD/claude-sessions.py" ~/.local/bin/claude-resume   # same script, defaults to 'resume'
 ```
+
+## Resuming a session from anywhere
+
+`claude --resume` only finds a session if you start it from the session's project directory. `resume` handles that for you: it finds the session, changes into its project directory, and runs `claude --resume <id>`.
+
+```bash
+claude-resume                    # pick from a list of all sessions
+claude-resume slide              # search: resumes it directly if exactly one session matches, otherwise shows a list
+claude-resume a1b2               # by ID prefix
+claude-resume --project my-repo  # only sessions from one project
+claude-resume a1b2 --fork        # continue in a new session ID, leaving the original untouched
+claude-resume a1b2 -- --model sonnet   # anything after -- is passed to claude
+claude-resume a1b2 -n            # dry run: just print the cd + claude command
+```
+
+(`claude-sessions resume ...` is the same thing.) In interactive mode, `o <n>` does the same for a row in the table.
+
+Notes:
+
+- **Your shell's directory doesn't change.** A script can't change its parent shell's directory, so the tool changes directory itself and then *becomes* `claude`. When you exit Claude you're back where you started.
+- **Archived sessions** are offered for restore first, then resumed.
+- **LIVE sessions** (already open in another terminal) ask for confirmation, because two processes would be writing to one transcript. `--fork` avoids the problem.
+- Empty sessions (no prompts) are left out of the list, because there's nothing to resume.
 
 ## Interactive mode
 
@@ -39,6 +63,7 @@ You get a numbered table and a `>` prompt. A `<sel>` is a single number (`3`), a
 
 | Command   | Action |
 |-----------|--------|
+| `o <n>`   | Open: change into the project directory and resume the session in `claude` |
 | `a <sel>` | Archive: move to the archive dir, hidden from `/resume` |
 | `d <sel>` | Delete permanently (you must type `yes`) |
 | `r <sel>` | Restore from the archive (in the archived view) |
@@ -60,6 +85,7 @@ claude-sessions.py list                          # all active sessions, newest f
 claude-sessions.py list --sort size --project my-repo
 claude-sessions.py list --archived
 claude-sessions.py info a1b2
+claude-sessions.py resume a1b2                   # see "Resuming a session from anywhere"
 claude-sessions.py archive a1b2 9f8e
 claude-sessions.py restore a1b2
 claude-sessions.py delete a1b2                   # asks you to type 'yes'

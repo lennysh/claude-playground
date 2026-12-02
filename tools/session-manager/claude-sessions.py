@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """
-claude-sessions — list, archive, restore, and delete Claude Code sessions.
+claude-sessions — list, resume, archive, restore, and delete Claude Code sessions.
+
+Symlink it as `claude-resume` to get a shortcut that defaults to `resume`.
 
 Run with no arguments for an interactive menu, or use subcommands:
 
     claude-sessions.py                    # interactive
     claude-sessions.py list [--archived] [--project TEXT] [--search TEXT]
+    claude-sessions.py resume [ID|TEXT] [--fork] [-- CLAUDE_ARGS...]
     claude-sessions.py archive ID [ID...]
     claude-sessions.py restore ID [ID...]
     claude-sessions.py delete  ID [ID...] [--archived] [-y]
@@ -266,6 +269,89 @@ def do_action(action: str, targets: list[Session], archive_root: Path,
     return done
 
 
+def encode_project(path: str) -> str:
+    """How Claude Code names a project dir: every non-alphanumeric char -> '-'."""
+    return re.sub(r"[^a-zA-Z0-9]", "-", path)
+
+
+def resume_session(s: Session, archive_root: Path, extra: list[str], fork: bool,
+                   dry: bool) -> int:
+    """chdir into the session's project and exec `claude --resume <id>`.
+    Only returns (with a non-zero code) if it could not launch."""
+    if s.archived:
+        if not confirm(f"  {s.id[:8]} is archived. Restore it and resume? [y/N]: "):
+            return 1
+        if not do_action("restore", [s], archive_root, force=False, dry=dry):
+            return 1
+    if s.live and not fork:
+        print(yellow(f"  {s.id[:8]} is LIVE in another terminal. Resuming it twice means two "
+                     "processes writing one transcript."))
+        if not confirm("  resume anyway? (or quit and use --fork) [y/N]: "):
+            return 1
+    if not s.cwd:
+        print(red(f"  {s.id[:8]} has no recorded project directory (empty session); nothing to resume"))
+        return 1
+    if not os.path.isdir(s.cwd):
+        print(red(f"  project directory no longer exists: {s.cwd}"))
+        return 1
+    if encode_project(s.cwd) != s.project_dir:
+        print(yellow(f"  warning: {s.cwd} doesn't match the session's project dir "
+                     f"{s.project_dir}; claude may not find the session"))
+    claude = shutil.which("claude")
+    if not claude:
+        print(red("  'claude' not found on PATH"))
+        return 1
+    argv = ["claude", "--resume", s.id] + (["--fork-session"] if fork else []) + extra
+    shown = f"cd {sh_quote(s.cwd)} && {' '.join(sh_quote(a) for a in argv)}"
+    if dry:
+        print(f"  (dry run) {shown}")
+        return 0
+    label = one_line(s.title or s.first_prompt, 60)
+    print(green(f"  resuming {s.id[:8]} {label!r}"))
+    print(dim(f"  {shown}"))
+    sys.stdout.flush()
+    os.chdir(s.cwd)
+    os.execv(claude, argv)
+    return 1  # not reached
+
+
+def sh_quote(a: str) -> str:
+    import shlex
+    return shlex.quote(a)
+
+
+def pick_and_resume(sessions: list[Session], query: str | None, args, extra: list[str]) -> int:
+    """Resolve QUERY (ID prefix or search text) to one session, prompting if needed."""
+    pool = [x for x in sessions if x.prompts > 0]
+    if query:
+        by_id = [x for x in sessions if x.id.startswith(query.lower())]
+        matches = by_id if len(by_id) == 1 else apply_filters(pool, None, query, args.sort)
+    else:
+        matches = pool
+    matches = apply_filters(matches, args.project, args.search, args.sort)
+    if not matches:
+        print(red(f"  no sessions match {query!r}" if query else "  no sessions"))
+        return 1
+    if len(matches) == 1:
+        target = matches[0]
+    else:
+        print_table(matches)
+        try:
+            ans = input(bold("\nresume which #? (enter to cancel) ")).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 1
+        if not ans:
+            return 1
+        try:
+            (i,) = parse_selection(ans, len(matches))
+        except ValueError:
+            print(red("  pick a single number"))
+            return 1
+        target = matches[i]
+    return resume_session(target, args.archive_dir, extra, args.fork, args.dry_run)
+
+
 # ----------------------------------------------------------------- display
 
 def print_table(sessions: list[Session], numbered: bool = True) -> None:
@@ -379,6 +465,7 @@ HELP = f"""
   {cyan('a <sel>')}   archive (hide from /resume, restorable)
   {cyan('d <sel>')}   delete permanently
   {cyan('r <sel>')}   restore from archive          (archived view)
+  {cyan('o <n>')}     open: cd into its project and resume it in claude
   {cyan('i <sel>')}   show details / file paths
   {cyan('/ text')}    search titles, prompts, paths  ({cyan('/')} alone clears)
   {cyan('p text')}    filter by project path         ({cyan('p')} alone clears)
@@ -461,6 +548,17 @@ def interactive(args) -> None:
         if cmd == "n":
             dry = not dry
             continue
+        if cmd == "o":
+            try:
+                (i,) = parse_selection(rest, len(shown))
+            except ValueError:
+                print(red("  give one row number, e.g. 'o 3'"))
+                continue
+            # On success this exec()s claude and never returns; we only get here
+            # on dry run, cancel, or failure (an archived session may have been restored).
+            resume_session(shown[i], archive_root, [], fork=False, dry=dry)
+            reload = True
+            continue
         if cmd in ("a", "d", "r", "i"):
             if not rest:
                 print(red("  give a selection, e.g. 'd 3' or 'a 1,4-6'"))
@@ -520,7 +618,7 @@ def add_common(p: argparse.ArgumentParser, suppress: bool) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="List, archive, restore, and delete Claude Code sessions.",
+        description="List, resume, archive, restore, and delete Claude Code sessions.",
         epilog="Run with no command for interactive mode.")
     add_common(ap, suppress=False)
     sub = ap.add_subparsers(dest="cmd")
@@ -531,7 +629,25 @@ def main() -> None:
         sp.add_argument("ids", nargs="+")
         if name == "delete":
             sp.add_argument("-y", "--yes", action="store_true", help="skip confirmation")
-    args = ap.parse_args()
+    rp = sub.add_parser("resume", help="cd into a session's project and run claude --resume",
+                        description="Resume a session from anywhere. QUERY is an ID prefix or "
+                                    "search text; with several matches (or none given) you pick "
+                                    "from a list. Arguments after -- go to claude.")
+    add_common(rp, suppress=True)
+    rp.add_argument("query", nargs="?")
+    rp.add_argument("--fork", action="store_true", help="resume into a new session ID (--fork-session)")
+
+    argv = sys.argv[1:]
+    # Invoked through a symlink named claude-resume -> behave like `resume`.
+    if Path(sys.argv[0]).name.startswith("claude-resume"):
+        argv = ["resume", *argv]
+    extra: list[str] = []
+    if "--" in argv:
+        cut = argv.index("--")
+        argv, extra = argv[:cut], argv[cut + 1:]
+    args = ap.parse_args(argv)
+    if extra and args.cmd != "resume":
+        ap.error("arguments after -- are only used by 'resume'")
     args.archive_dir = args.archive_dir.expanduser()
 
     if args.cmd is None:
@@ -544,6 +660,9 @@ def main() -> None:
     archived = args.archived or args.cmd == "restore"
     root = args.archive_dir if archived else CLAUDE_DIR
     sessions = discover(root, archived, live)
+
+    if args.cmd == "resume":
+        sys.exit(pick_and_resume(sessions, args.query, args, extra))
 
     if args.cmd == "list":
         shown = apply_filters(sessions, args.project, args.search, args.sort)

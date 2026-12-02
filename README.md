@@ -7,7 +7,7 @@ A collection of scripts, tools, hooks, and other bits for working with [Claude C
 | Tool | What it does | Language |
 |------|--------------|----------|
 | [claude-usage](tools/claude-usage/README.md) | Hook + report command that keeps a permanent, deduplicated ledger of your Claude Code token usage and estimated cost | Python, Bash installer |
-| [session-manager](tools/session-manager/README.md) | List all Claude Code sessions across projects, then archive, restore, or delete them (interactive or CLI) | Python |
+| [session-manager](tools/session-manager/README.md) | List all Claude Code sessions across projects; resume any of them from any directory, or archive, restore, or delete them (interactive or CLI) | Python |
 
 ## Layout
 
