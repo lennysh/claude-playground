@@ -33,8 +33,8 @@ ln -sf "$PWD/claude-sessions.py" ~/.local/bin/claude-resume   # same script, def
 `claude --resume` only finds a session if you start it from the session's project directory. `resume` handles that for you: it finds the session, changes into its project directory, and runs `claude --resume <id>`.
 
 ```bash
-claude-resume                    # pick from a list of all sessions
-claude-resume slide              # search: resumes it directly if exactly one session matches, otherwise shows a list
+claude-resume                    # open the picker: type to filter, Enter to resume
+claude-resume slide              # resumes directly if exactly one session matches, otherwise opens the picker pre-filtered
 claude-resume a1b2               # by ID prefix
 claude-resume --project my-repo  # only sessions from one project
 claude-resume a1b2 --fork        # continue in a new session ID, leaving the original untouched
@@ -42,7 +42,7 @@ claude-resume a1b2 -- --model sonnet   # anything after -- is passed to claude
 claude-resume a1b2 -n            # dry run: just print the cd + claude command
 ```
 
-(`claude-sessions resume ...` is the same thing.) In interactive mode, `o <n>` does the same for a row in the table.
+(`claude-sessions resume ...` is the same thing.) In the picker, `Enter` resumes the highlighted session.
 
 Notes:
 
@@ -56,25 +56,50 @@ Notes:
 Run it with no arguments:
 
 ```bash
-./claude-sessions.py
+claude-sessions
 ```
 
-You get a numbered table and a `>` prompt. A `<sel>` is a single number (`3`), a list or range (`1,4,7-9`), or `all`. Selections refer to the rows currently shown, so filter first, then act.
+This opens a full-screen picker, much like `fzf`:
 
-| Command   | Action |
-|-----------|--------|
-| `o <n>`   | Open: change into the project directory and resume the session in `claude` |
-| `a <sel>` | Archive: move to the archive dir, hidden from `/resume` |
-| `d <sel>` | Delete permanently (you must type `yes`) |
-| `r <sel>` | Restore from the archive (in the archived view) |
-| `i <sel>` | Details: title, first prompt, cost, every file path, and the `claude --resume` command |
-| `/ text`  | Search titles, prompts, IDs, and paths (`/` alone clears it) |
-| `p text`  | Filter by project path (`p` alone clears it) |
-| `s`       | Cycle the sort: date → size → prompts |
-| `v`       | Switch between the active and archived views |
-| `e`       | Hide or show empty sessions (0 prompts) |
-| `n`       | Turn dry-run mode on or off |
-| `h` / `q` | Help / quit |
+```text
+ claude-sessions  │  ACTIVE  │  sort: date  │  3/42 sessions, 41.2M  │  1 marked
+> webapp auth
+  LAST ACTIVE          SIZE   #P  PROJECT     TITLE
+● 2026-12-01 19:41     9.6M   74  my-webapp   Refactor auth middleware [LIVE]
+  2026-11-28 10:02     2.1M   12  my-webapp   Add OAuth login
+  2026-11-20 16:45   880.0K    3  my-webapp   Auth token expiry bug
+────────────────────────────────────────────────────────────────────────
+ e5f6a7b8-0000-4000-8000-000000000000 LIVE
+ /home/me/src/my-webapp
+ 2026-12-01 19:41  ·  74 prompts  ·  9.6M  $12.40
+ first prompt: The auth middleware is getting hard to follow, can we…
+
+ Enter resume  Tab mark  ^A archive  ^X delete  ^R restore  ^T active/archived  ^S sort ...
+```
+
+**Type to filter.** The list narrows as you type. Every word must match somewhere in the title, first prompt, project path, or session ID, in any order. So `webapp auth` finds sessions in `my-webapp` that mention auth.
+
+| Key | Action |
+|-----|--------|
+| *typing* | Filter (`Backspace`, `^W` deletes a word, `^U` clears) |
+| `↑` `↓` / `^P` `^N`, `PgUp` `PgDn`, `Home` `End` | Move |
+| `Enter` | **Resume** the highlighted session (changes into its project directory and runs `claude --resume`) |
+| `Tab` | Mark or unmark a session for archive/delete (`Shift-Tab` marks or unmarks every visible row) |
+| `^A` | Archive the marked sessions, or the highlighted one if none are marked |
+| `^X` | Delete permanently (you must type `yes`) |
+| `^R` | Restore (in the archived view) |
+| `^T` | Switch between the active and archived views |
+| `^S` | Cycle the sort: date → size → prompts |
+| `^E` | Hide or show empty sessions (0 prompts) |
+| `Esc` | Clear the filter, then the marks, then quit (`^C` quits right away) |
+
+The preview pane at the bottom shows the highlighted session's ID, project path, cost, and first prompt. It appears when the terminal is at least 22 rows tall.
+
+If a resume is cancelled (for example, a LIVE session you decide not to open), press Enter to return to the picker with your filter still in place.
+
+### Plain mode
+
+`claude-sessions --plain` gives the older numbered menu (`a 3`, `d 1,4-6`, `o 2`, `/ text`, …) for terminals where a full-screen UI isn't practical. Type `h` in it for help.
 
 ## Command-line mode
 

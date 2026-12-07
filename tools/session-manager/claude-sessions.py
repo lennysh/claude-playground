@@ -4,7 +4,8 @@ claude-sessions — list, resume, archive, restore, and delete Claude Code sessi
 
 Symlink it as `claude-resume` to get a shortcut that defaults to `resume`.
 
-Run with no arguments for an interactive menu, or use subcommands:
+Run with no arguments for a full-screen picker (type to filter, Enter to resume,
+Tab to mark, ^A archive, ^X delete), or use subcommands:
 
     claude-sessions.py                    # interactive
     claude-sessions.py list [--archived] [--project TEXT] [--search TEXT]
@@ -32,12 +33,14 @@ unless --force is given.
 from __future__ import annotations
 
 import argparse
+import curses
 import json
 import os
 import re
 import shutil
 import sys
 from dataclasses import dataclass, field
+from functools import cached_property
 from datetime import datetime
 from pathlib import Path
 
@@ -86,7 +89,7 @@ class Session:
     def paths(self) -> list[Path]:
         return [self.transcript, *self.extra_paths]
 
-    @property
+    @cached_property
     def size(self) -> int:
         return sum(path_size(p) for p in self.paths)
 
@@ -94,7 +97,7 @@ class Session:
     def project(self) -> str:
         if self.cwd:
             return Path(self.cwd).name or self.cwd
-        return self.project_dir
+        return "?"  # empty sessions never record their directory
 
     @property
     def label(self) -> str:
@@ -170,7 +173,8 @@ def parse_transcript(s: Session) -> None:
                         content = " ".join(texts) if texts else None
                     if not isinstance(content, str) or d.get("isMeta"):
                         continue
-                    if content.lstrip().startswith(("<command-", "<local-command", "<task-notification", "<system-reminder")):
+                    if content.lstrip().startswith(("<command-", "<local-command", "<task-notification",
+                                                     "<system-reminder", "<bash-")):
                         continue
                     s.prompts += 1
                     if not s.first_prompt:
@@ -216,23 +220,23 @@ def discover(root: Path, archived: bool, live: set[str]) -> list[Session]:
 
 # ----------------------------------------------------------------- actions
 
-def move_session(s: Session, dest_root: Path, dry: bool) -> None:
+def move_session(s: Session, dest_root: Path, dry: bool, log=print) -> None:
     for src in s.paths:
         rel = src.relative_to(s.root)
         dst = dest_root / rel
         if dst.exists():
             raise FileExistsError(f"destination already exists: {dst}")
         if dry:
-            print(dim(f"  would move {src} -> {dst}"))
+            log(dim(f"  would move {src} -> {dst}"))
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src), str(dst))
 
 
-def delete_session(s: Session, dry: bool) -> None:
+def delete_session(s: Session, dry: bool, log=print) -> None:
     for p in s.paths:
         if dry:
-            print(dim(f"  would delete {p}"))
+            log(dim(f"  would delete {p}"))
         elif p.is_dir() and not p.is_symlink():
             shutil.rmtree(p)
         else:
@@ -240,31 +244,31 @@ def delete_session(s: Session, dry: bool) -> None:
 
 
 def do_action(action: str, targets: list[Session], archive_root: Path,
-              force: bool, dry: bool) -> int:
+              force: bool, dry: bool, log=print) -> int:
     done = 0
     for s in targets:
         name = f"{s.id[:8]} {one_line(s.title or s.first_prompt, 50) or '(no prompts)'!r}"
         if s.live and not force:
-            print(yellow(f"  skip {name}: session is LIVE (use --force to override)"))
+            log(yellow(f"  skip {name}: session is LIVE (use --force to override)"))
             continue
         try:
             if action == "archive":
                 if s.archived:
-                    print(yellow(f"  skip {name}: already archived"))
+                    log(yellow(f"  skip {name}: already archived"))
                     continue
-                move_session(s, archive_root, dry)
+                move_session(s, archive_root, dry, log)
             elif action == "restore":
                 if not s.archived:
-                    print(yellow(f"  skip {name}: not archived"))
+                    log(yellow(f"  skip {name}: not archived"))
                     continue
-                move_session(s, CLAUDE_DIR, dry)
+                move_session(s, CLAUDE_DIR, dry, log)
             elif action == "delete":
-                delete_session(s, dry)
+                delete_session(s, dry, log)
         except OSError as e:
-            print(red(f"  error {name}: {e}"))
+            log(red(f"  error {name}: {e}"))
             continue
         verb = {"archive": "archived", "restore": "restored", "delete": "deleted"}[action]
-        print(green(f"  {'(dry run) ' if dry else ''}{verb} {name}"))
+        log(green(f"  {'(dry run) ' if dry else ''}{verb} {name}"))
         done += 1
     return done
 
@@ -332,8 +336,10 @@ def pick_and_resume(sessions: list[Session], query: str | None, args, extra: lis
     if not matches:
         print(red(f"  no sessions match {query!r}" if query else "  no sessions"))
         return 1
-    if len(matches) == 1:
+    if len(matches) == 1 and query:
         target = matches[0]
+    elif not args.plain and sys.stdin.isatty() and sys.stdout.isatty():
+        return run_tui(args, query=query or "", hide_empty=True, extra=extra, fork=args.fork)
     else:
         print_table(matches)
         try:
@@ -598,6 +604,332 @@ def interactive(args) -> None:
         print(red(f"  unknown command {cmd!r} — 'h' for help"))
 
 
+# ----------------------------------------------------------------- full-screen TUI
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+SORTS = ("date", "size", "prompts")
+TUI_KEYS = ("Enter resume  Tab mark  ^A archive  ^X delete  ^R restore  "
+            "^T active/archived  ^S sort  ^E empty  ^U clear  Esc quit")
+
+
+def strip_ansi(t: str) -> str:
+    return ANSI_RE.sub("", t)
+
+
+def matches_terms(s: Session, terms: list[str]) -> bool:
+    """Every whitespace-separated term must appear somewhere (any order)."""
+    hay = f"{s.title} {s.first_prompt} {s.cwd} {s.project_dir} {s.id}".lower()
+    return all(t in hay for t in terms)
+
+
+class SessionTUI:
+    """fzf-style picker: type to filter, arrows to move, keys for actions.
+
+    run() returns a Session to resume, or None to quit. The caller does the
+    actual resume outside curses and can call run() again to come back."""
+
+    def __init__(self, args, query: str = "", hide_empty: bool = False):
+        self.args = args
+        self.archive_root: Path = args.archive_dir
+        self.view = "archived" if args.archived else "active"
+        self.query = query
+        self.sort = args.sort
+        self.hide_empty = hide_empty
+        self.dry = args.dry_run
+        self.marked: set[str] = set()
+        self.cursor = 0
+        self.top = 0
+        self.msg = ""
+        self.msg_attr = 0
+        self.all: list[Session] = []
+        self.reload()
+
+    # -- data
+    def reload(self) -> None:
+        root = self.archive_root if self.view == "archived" else CLAUDE_DIR
+        self.all = discover(root, self.view == "archived", live_session_ids())
+        self.marked &= {s.id for s in self.all}
+
+    def visible(self) -> list[Session]:
+        terms = self.query.lower().split()
+        rows = [s for s in self.all
+                if (not self.hide_empty or s.prompts > 0) and matches_terms(s, terms)]
+        return apply_filters(rows, self.args.project, self.args.search, self.sort)
+
+    def targets(self, vis: list[Session]) -> list[Session]:
+        if self.marked:
+            return [s for s in self.all if s.id in self.marked]
+        return [vis[self.cursor]] if vis else []
+
+    # -- curses helpers
+    def put(self, y: int, x: int, text: str, attr: int = 0) -> None:
+        h, w = self.scr.getmaxyx()
+        if y < 0 or y >= h or x >= w:
+            return
+        try:
+            self.scr.addnstr(y, x, text, max(0, w - x - (1 if y == h - 1 else 0)), attr)
+        except curses.error:
+            pass
+
+    def color(self, n: int) -> int:
+        return curses.color_pair(n) if self.colors else 0
+
+    def ask(self, prompt: str) -> str | None:
+        """Read a line in the message bar. Esc cancels."""
+        h, _ = self.scr.getmaxyx()
+        buf = ""
+        while True:
+            self.scr.move(h - 2, 0)
+            self.scr.clrtoeol()
+            self.put(h - 2, 0, prompt + buf, self.color(3) | curses.A_BOLD)
+            self.scr.refresh()
+            ch = self.scr.get_wch()
+            if ch in ("\n", "\r", curses.KEY_ENTER):
+                return buf
+            if ch in ("\x1b", "\x03", "\x07"):
+                return None
+            if ch in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
+                buf = buf[:-1]
+            elif isinstance(ch, str) and ch.isprintable():
+                buf += ch
+
+    def say(self, text: str, kind: str = "info") -> None:
+        self.msg = strip_ansi(text).strip()
+        self.msg_attr = {"info": self.color(2), "warn": self.color(3),
+                         "error": self.color(4) | curses.A_BOLD}[kind]
+
+    # -- drawing
+    def draw(self, vis: list[Session]) -> None:
+        scr = self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        if h < 10 or w < 50:
+            self.put(0, 0, "terminal too small — enlarge it or press Esc")
+            scr.refresh()
+            return
+        preview_h = 6 if h >= 22 else 0
+        list_top = 3
+        list_h = h - list_top - 2 - (preview_h + 1 if preview_h else 0)
+
+        # header
+        total = sum(s.size for s in vis)
+        hdr = (f" claude-sessions  │  {self.view.upper()}  │  sort: {self.sort}  │  "
+               f"{len(vis)}/{len(self.all)} sessions, {human(total)}")
+        if self.marked:
+            hdr += f"  │  {len(self.marked)} marked"
+        if self.hide_empty:
+            hdr += "  │  hiding empty"
+        if self.dry:
+            hdr += "  │  DRY RUN"
+        self.put(0, 0, hdr.ljust(w), self.color(1) | curses.A_BOLD | curses.A_REVERSE)
+
+        # columns
+        proj_w = min(24, max([len(s.project) for s in vis] + [7]))
+        title_x = 2 + 16 + 2 + 7 + 2 + 3 + 2 + proj_w + 2
+        self.put(2, 0, f"  {'LAST ACTIVE':16}  {'SIZE':>7}  {'#P':>3}  {'PROJECT':{proj_w}}  TITLE",
+                 curses.A_BOLD | curses.A_UNDERLINE)
+
+        # scrolling
+        if self.cursor < self.top:
+            self.top = self.cursor
+        elif self.cursor >= self.top + list_h:
+            self.top = self.cursor - list_h + 1
+        for row, s in enumerate(vis[self.top:self.top + list_h]):
+            i = self.top + row
+            y = list_top + row
+            mark = "●" if s.id in self.marked else " "
+            when = datetime.fromtimestamp(s.mtime).strftime("%Y-%m-%d %H:%M")
+            line = f"{mark} {when}  {human(s.size):>7}  {s.prompts:>3}  {s.project[:proj_w]:{proj_w}}  "
+            label = s.title or s.first_prompt or "(no prompts)"
+            base = curses.A_REVERSE if i == self.cursor else 0
+            mark_attr = self.color(3) | curses.A_BOLD if s.id in self.marked else 0
+            if i == self.cursor:
+                self.put(y, 0, " " * w, base)
+            self.put(y, 0, line, base | mark_attr)
+            lab_attr = base | (curses.A_DIM if not (s.title or s.first_prompt) else 0)
+            tag = " [LIVE]" if s.live else ""
+            room = max(0, w - title_x - len(tag) - 1)
+            shown_label = label if len(label) <= room else label[:max(0, room - 1)] + "…"
+            self.put(y, title_x, shown_label, lab_attr)
+            if tag:
+                self.put(y, title_x + len(shown_label), tag, base | self.color(2) | curses.A_BOLD)
+        if not vis:
+            self.put(list_top, 2, "no matching sessions", curses.A_DIM)
+
+        # preview
+        if preview_h and vis:
+            s = vis[self.cursor]
+            py = h - 2 - preview_h - 1
+            self.put(py, 0, "─" * w, curses.A_DIM)
+            flags = (" LIVE" if s.live else "") + (" ARCHIVED" if s.archived else "")
+            cost = f"  ${s.cost:.2f}" if s.cost is not None else ""
+            self.put(py + 1, 1, f"{s.id}{flags}", curses.A_BOLD | (self.color(2) if s.live else 0))
+            self.put(py + 2, 1, f"{s.cwd or s.project_dir}", self.color(1))
+            self.put(py + 3, 1, f"{datetime.fromtimestamp(s.mtime):%Y-%m-%d %H:%M}  ·  "
+                                f"{s.prompts} prompts  ·  {human(s.size)}{cost}", curses.A_DIM)
+            import textwrap
+            first = textwrap.wrap(f"first prompt: {s.first_prompt or '-'}", max(10, w - 2))
+            for k, ln in enumerate(first[:preview_h - 3]):
+                self.put(py + 4 + k, 1, ln)
+
+        # message + keys
+        if self.msg:
+            self.put(h - 2, 0, " " + self.msg, self.msg_attr)
+        self.put(h - 1, 0, (" " + TUI_KEYS).ljust(w), curses.A_REVERSE | curses.A_DIM)
+
+        # search line last, so the cursor sits there
+        self.put(1, 0, "> ", self.color(1) | curses.A_BOLD)
+        self.put(1, 2, self.query)
+        if not self.query:
+            self.put(1, 2, "type to filter (title, prompt, project, ID)…", curses.A_DIM)
+        try:
+            scr.move(1, min(w - 1, 2 + len(self.query)))
+        except curses.error:
+            pass
+        scr.refresh()
+
+    # -- actions
+    def act(self, action: str, vis: list[Session]) -> None:
+        targets = self.targets(vis)
+        if not targets:
+            return
+        if action == "archive" and self.view == "archived":
+            return self.say("already archived — ^T switches to the active view", "warn")
+        if action == "restore" and self.view != "archived":
+            return self.say("restore works in the archived view — press ^T", "warn")
+        size = human(sum(s.size for s in targets))
+        what = (f"{len(targets)} sessions" if len(targets) > 1
+                else repr(one_line(targets[0].title or targets[0].first_prompt or targets[0].id[:8], 40)))
+        if action == "delete" and not self.dry:
+            ans = self.ask(f" PERMANENTLY delete {what} ({size})? type yes: ")
+            ok = ans is not None and ans.strip().lower() == "yes"
+        else:
+            ans = self.ask(f" {action} {what} ({size})? [y/N] ")
+            ok = ans is not None and ans.strip().lower() in ("y", "yes")
+        if not ok:
+            return self.say("cancelled", "warn")
+        logs: list[str] = []
+        n = do_action(action, targets, self.archive_root, self.args.force, self.dry, log=logs.append)
+        skipped = [strip_ansi(l).strip() for l in logs if "skip" in l or "error" in l]
+        verb = {"archive": "archived", "restore": "restored", "delete": "deleted"}[action]
+        text = f"{'(dry run) ' if self.dry else ''}{verb} {n} of {len(targets)}"
+        if skipped:
+            text += f" — {skipped[0]}" + (f" (+{len(skipped) - 1} more)" if len(skipped) > 1 else "")
+        self.say(text, "warn" if skipped else "info")
+        self.marked.clear()
+        if not self.dry:
+            self.reload()
+
+    # -- main loop
+    def run(self, scr) -> Session | None:
+        self.scr = scr
+        curses.raw()  # deliver ^S ^C etc. to us instead of the tty
+        scr.keypad(True)
+        try:
+            curses.curs_set(1)
+        except curses.error:
+            pass
+        self.colors = False
+        if curses.has_colors() and not os.environ.get("NO_COLOR"):
+            curses.start_color()
+            curses.use_default_colors()
+            for n, fg in ((1, curses.COLOR_CYAN), (2, curses.COLOR_GREEN),
+                          (3, curses.COLOR_YELLOW), (4, curses.COLOR_RED)):
+                curses.init_pair(n, fg, -1)
+            self.colors = True
+
+        while True:
+            vis = self.visible()
+            self.cursor = max(0, min(self.cursor, len(vis) - 1))
+            self.draw(vis)
+            try:
+                ch = scr.get_wch()
+            except KeyboardInterrupt:
+                return None
+            h, _ = scr.getmaxyx()
+            page = max(1, h - 12)
+            prev_query = self.query
+            if ch != curses.KEY_RESIZE:
+                self.msg = ""
+
+            if ch in ("\x03",):                               # ^C
+                return None
+            elif ch == "\x1b":                                # Esc
+                if self.query:
+                    self.query = ""
+                elif self.marked:
+                    self.marked.clear()
+                else:
+                    return None
+            elif ch in ("\n", "\r", curses.KEY_ENTER):
+                if vis:
+                    return vis[self.cursor]
+            elif ch in (curses.KEY_UP, "\x10"):               # ↑ / ^P
+                self.cursor -= 1
+            elif ch in (curses.KEY_DOWN, "\x0e"):             # ↓ / ^N
+                self.cursor += 1
+            elif ch == curses.KEY_PPAGE:
+                self.cursor -= page
+            elif ch == curses.KEY_NPAGE:
+                self.cursor += page
+            elif ch == curses.KEY_HOME:
+                self.cursor = 0
+            elif ch == curses.KEY_END:
+                self.cursor = len(vis) - 1
+            elif ch == "\t":                                  # mark
+                if vis:
+                    sid = vis[self.cursor].id
+                    self.marked ^= {sid}
+                    self.cursor += 1
+            elif ch == curses.KEY_BTAB:                       # shift-tab: mark all shown / none
+                ids = {s.id for s in vis}
+                self.marked = set() if ids <= self.marked else self.marked | ids
+            elif ch == "\x01":
+                self.act("archive", vis)
+            elif ch == "\x18":
+                self.act("delete", vis)
+            elif ch == "\x12":
+                self.act("restore", vis)
+            elif ch == "\x14":                                # ^T view
+                self.view = "active" if self.view == "archived" else "archived"
+                self.marked.clear()
+                self.cursor = 0
+                self.reload()
+            elif ch == "\x13":                                # ^S sort
+                self.sort = SORTS[(SORTS.index(self.sort) + 1) % len(SORTS)]
+            elif ch == "\x05":                                # ^E
+                self.hide_empty = not self.hide_empty
+            elif ch == "\x15":                                # ^U
+                self.query = ""
+            elif ch == "\x17":                                # ^W delete word
+                self.query = re.sub(r"\S*\s*$", "", self.query.rstrip())
+            elif ch in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
+                self.query = self.query[:-1]
+            elif isinstance(ch, str) and ch.isprintable():
+                self.query += ch
+            if self.query != prev_query:
+                self.cursor = 0
+
+
+def run_tui(args, query: str = "", hide_empty: bool = False, extra: list[str] | None = None,
+            fork: bool = False) -> int:
+    """Run the TUI; resume whatever the user picks. Comes back to the TUI if a
+    resume is cancelled or fails."""
+    os.environ.setdefault("ESCDELAY", "25")
+    tui = SessionTUI(args, query, hide_empty)
+    while True:
+        target = curses.wrapper(tui.run)
+        if target is None:
+            return 0
+        rc = resume_session(target, args.archive_dir, extra or [], fork, tui.dry)
+        # Only reached on dry run, cancel, or failure.
+        try:
+            input(dim("\n  [enter to go back]"))
+        except (EOFError, KeyboardInterrupt):
+            return rc
+        tui.reload()
+
+
 # ----------------------------------------------------------------- cli
 
 def add_common(p: argparse.ArgumentParser, suppress: bool) -> None:
@@ -614,6 +946,8 @@ def add_common(p: argparse.ArgumentParser, suppress: bool) -> None:
     p.add_argument("--sort", choices=("date", "size", "prompts"), default=d("date"))
     p.add_argument("--force", action="store_true", default=d(False), help="allow acting on LIVE sessions")
     p.add_argument("-n", "--dry-run", action="store_true", default=d(False), help="show what would happen")
+    p.add_argument("--plain", action="store_true", default=d(False),
+                   help="use the simple numbered menu instead of the full-screen picker")
 
 
 def main() -> None:
@@ -653,7 +987,10 @@ def main() -> None:
     if args.cmd is None:
         if not sys.stdin.isatty():
             ap.error("interactive mode needs a terminal; use a subcommand")
-        interactive(args)
+        if args.plain:
+            interactive(args)
+        else:
+            sys.exit(run_tui(args))
         return
 
     live = live_session_ids()
