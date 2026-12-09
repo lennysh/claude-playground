@@ -8,6 +8,8 @@ Options:
   --since DATE      YYYY-MM-DD (inclusive, local time)
   --until DATE      YYYY-MM-DD (inclusive, local time)
   --project TEXT    only rows whose working directory contains TEXT
+  --model TEXT      only calls whose model name contains TEXT (e.g. opus)
+  --by-model        break every row down by model (sub-rows under each row)
   --top N           show at most N rows (largest cost first for non-time groupings)
   --csv             CSV output instead of a table
 
@@ -92,12 +94,16 @@ def key_for(r, by, dt):
     if by == "project":
         return short_path(r.get("cwd"))
     if by == "model":
-        return (r.get("model") or "?") + (" (fast)" if r.get("speed") == "fast" else "")
+        return model_label(r)
     if by == "session":
         return r.get("session_id") or "?"
     if by == "host":
         return r.get("host") or "?"
     raise ValueError(by)
+
+
+def model_label(r):
+    return (r.get("model") or "?") + (" (fast)" if r.get("speed") == "fast" else "")
 
 
 def human(n):
@@ -115,9 +121,13 @@ def main():
     ap.add_argument("--since")
     ap.add_argument("--until")
     ap.add_argument("--project")
+    ap.add_argument("--model", help="only calls whose model name contains TEXT")
+    ap.add_argument("--by-model", action="store_true", help="break every row down by model")
     ap.add_argument("--top", type=int)
     ap.add_argument("--csv", action="store_true")
     a = ap.parse_args()
+    if a.by_model and a.by == "model":
+        ap.error("--by-model is redundant with the 'model' view")
 
     if not os.path.exists(LEDGER):
         sys.exit(f"no ledger at {LEDGER}")
@@ -134,6 +144,7 @@ def main():
 
     cols = ["calls", "input", "output", "cache_write", "cache_read", "cost"]
     groups = defaultdict(lambda: dict.fromkeys(cols, 0))
+    by_model = defaultdict(lambda: defaultdict(lambda: dict.fromkeys(cols, 0)))  # row -> model -> stats
     unknown = defaultdict(int)
     session_labels = {}
     first = last = None
@@ -150,26 +161,33 @@ def main():
                 continue
             if a.project and a.project.lower() not in (r.get("cwd") or "").lower():
                 continue
+            if a.model and a.model.lower() not in (r.get("model") or "").lower():
+                continue
             first = dt if first is None or dt < first else first
             last = dt if last is None or dt > last else last
             k = key_for(r, a.by, dt)
             if a.by == "session" and (k not in session_labels or dt < session_labels[k][0]):
                 session_labels[k] = (dt, r.get("cwd"))
-            g = groups[k]
-            g["calls"] += 1
-            g["input"] += r["input_tokens"]
-            g["output"] += r["output_tokens"]
-            g["cache_write"] += r["cache_creation_input_tokens"]
-            g["cache_read"] += r["cache_read_input_tokens"]
-            g["cost"] += cost(r, pricing, unknown)
+            usd = cost(r, pricing, unknown)
+            for g in (groups[k], by_model[k][model_label(r)] if a.by_model else None):
+                if g is None:
+                    continue
+                g["calls"] += 1
+                g["input"] += r["input_tokens"]
+                g["output"] += r["output_tokens"]
+                g["cache_write"] += r["cache_creation_input_tokens"]
+                g["cache_read"] += r["cache_read_input_tokens"]
+                g["cost"] += usd
 
     if not groups:
         print("no usage in that range")
         return
 
     if a.by == "session":  # label = first-seen date + session prefix + first folder
-        groups = {f"{session_labels[k][0]:%Y-%m-%d} {k[:8]} {os.path.basename(session_labels[k][1] or '?')}": g
-                  for k, g in groups.items()}
+        label = {k: f"{session_labels[k][0]:%Y-%m-%d} {k[:8]} {os.path.basename(session_labels[k][1] or '?')}"
+                 for k in groups}
+        groups = {label[k]: g for k, g in groups.items()}
+        by_model = {label[k]: m for k, m in by_model.items()}
 
     time_based = a.by in ("daily", "weekly", "monthly")
     rows = sorted(groups.items(), key=(lambda kv: kv[0]) if time_based else (lambda kv: -kv[1]["cost"]))
@@ -180,12 +198,23 @@ def main():
         for c in cols:
             total[c] += g[c]
 
+    def models_of(k):  # a row's per-model stats, most expensive first
+        return sorted(by_model[k].items(), key=lambda kv: -kv[1]["cost"])
+
     if a.csv:
         w = csv.writer(sys.stdout)
-        w.writerow([a.by] + cols)
-        for k, g in rows:
-            w.writerow([k] + [round(g[c], 4) if c == "cost" else g[c] for c in cols])
-        w.writerow(["TOTAL"] + [round(total[c], 4) if c == "cost" else total[c] for c in cols])
+        val = lambda g: [round(g[c], 4) if c == "cost" else g[c] for c in cols]
+        if a.by_model:  # flat: one line per (row, model); no subtotal lines
+            w.writerow([a.by, "model"] + cols)
+            for k, _ in rows:
+                for m, mg in models_of(k):
+                    w.writerow([k, m] + val(mg))
+            w.writerow(["TOTAL", ""] + val(total))
+        else:
+            w.writerow([a.by] + cols)
+            for k, g in rows:
+                w.writerow([k] + val(g))
+            w.writerow(["TOTAL"] + val(total))
         return
 
     header = [a.by.capitalize(), "Calls", "Input", "Output", "Cache wr", "Cache rd", "Est. $"]
@@ -194,7 +223,11 @@ def main():
         return [k, f"{g['calls']:,}", human(g["input"]), human(g["output"]),
                 human(g["cache_write"]), human(g["cache_read"]), f"${g['cost']:,.2f}"]
 
-    table = [fmt(k, g) for k, g in rows]
+    table = []
+    for k, g in rows:
+        table.append(fmt(k, g))
+        if a.by_model:
+            table += [fmt("  └ " + m, mg) for m, mg in models_of(k)]
     foot = fmt("TOTAL", total)
     widths = [max(len(str(x[i])) for x in [header, foot] + table) for i in range(len(header))]
     line = lambda cells: "  ".join(str(c).ljust(widths[0]) if i == 0 else str(c).rjust(widths[i])

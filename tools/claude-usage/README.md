@@ -65,7 +65,7 @@ claude-usage                          # daily totals (default)
 claude-usage weekly
 claude-usage monthly
 claude-usage project --top 10         # most expensive projects first
-claude-usage model
+claude-usage model                    # cost per model
 claude-usage session --days 7         # sessions in the last 7 days
 claude-usage host                     # useful if you combine ledgers from several machines
 
@@ -74,9 +74,32 @@ claude-usage daily --days 14
 claude-usage daily --since 2026-11-01 --until 2026-11-30
 claude-usage weekly --project my-repo # rows whose working directory contains "my-repo"
 
+# break any view down by model
+claude-usage weekly --by-model        # each week, with a sub-row per model
+claude-usage project --by-model --top 5
+claude-usage weekly --model opus      # only calls to models whose name contains "opus"
+
 # export
 claude-usage monthly --csv > usage.csv
+claude-usage weekly --by-model --csv > usage-by-model.csv   # one line per week and model
 ```
+
+`--by-model` adds an indented sub-row for each model under every row, most expensive first. The sub-rows add up to the row above them, and the TOTAL line is unchanged:
+
+```text
+$ claude-usage weekly --by-model
+Weekly                 Calls  Input  Output  Cache wr  Cache rd   Est. $
+---------------------  -----  -----  ------  --------  --------  -------
+week of 2026-11-02       400    900  500.0K      6.0M     90.0M   $60.00
+  └ claude-opus-5-5      400    900  500.0K      6.0M     90.0M   $60.00
+week of 2026-11-09       700   1.5K  800.0K      9.0M    140.0M   $95.00
+  └ claude-opus-5-5      520   1.1K  600.0K      6.5M    100.0M   $70.00
+  └ claude-sonnet-5-5    180    400  200.0K      2.5M     40.0M   $25.00
+---------------------  -----  -----  ------  --------  --------  -------
+TOTAL                  1,100   2.4K    1.3M     15.0M    230.0M  $155.00
+```
+
+Models running in fast mode are listed separately, with `(fast)` after the name. `--by-model` can't be combined with the `model` view, which is already per-model.
 
 | Column   | Meaning |
 |----------|---------|
